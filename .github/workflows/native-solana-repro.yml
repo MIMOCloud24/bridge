@@ -1,0 +1,192 @@
+name: Native Solana deployment reproduction
+
+on:
+  push:
+    branches:
+      - agent/native-base-bridge-repro-91759
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-base-bridge-repro-91759
+  cancel-in-progress: false
+
+jobs:
+  reproduce:
+    name: Rebuild on Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    env:
+      SOURCE_COMMIT: 91759ebac2d9e34ba69696e516c1883acbca095f
+      CARGO_LOCK_SHA256: 19f072180d0bc0d478eaced116bf5a87519e5c71385b3ec8d1daed6a012df319
+      AGAVE_URL: https://github.com/anza-xyz/agave/releases/download/v2.1.21/solana-release-aarch64-apple-darwin.tar.bz2
+      AGAVE_SHA256: 8a1291168574840cbb0fe9dd22540f7711f6c2ec0c1fe101ab4bdf44da5f28b0
+      CARGO_BUILD_SBF_SHA256: e5b55be5bd22122feedfff845237e7d72ec4134dd2f2186acce15907e15d27a0
+      PLATFORM_TOOLS_URL: https://github.com/anza-xyz/platform-tools/releases/download/v1.43/platform-tools-osx-aarch64.tar.bz2
+      PLATFORM_TOOLS_SHA256: df6c8377868781c88ffa1e31b980ef755cc238c5a5110c457f09780d584a2e69
+      PLATFORM_RUSTC_SHA256: 8f5a063de83fa872d4b1587b3bd909f1be71d5d70d91fafcb1115ef0f8887612
+      PLATFORM_CARGO_SHA256: daf59afeb032a4786bd812c67879102a55fdacffcbb92624e258ded6c1ef68d6
+      PLATFORM_OBJCOPY_SHA256: b309d5dec47d9fb17eb5d429701084d07a5a0b71b17d0f1e434a07dddfce702a
+      PLATFORM_LIBSTD_SHA256: 59b0ccc778b54e96e62b7db63ed70756192b26aac524908127cace8264456784
+      EXPECTED_BRIDGE_SHA256: 940a2c73f6a8b40c1ad57f4cf20ac19da8b386617a72c7207ce959e70ffeda14
+      EXPECTED_RELAYER_SHA256: 9025eb7b75c49fbb3a493b6d29054109e342a77f7b4d241ff6ee56e6196979a1
+
+    steps:
+      - name: Check out the isolated reproduction branch
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Install the source-pinned host Rust
+        uses: dtolnay/rust-toolchain@5d458579430fc14a04a08a1e7d3694f545e91ce6
+        with:
+          toolchain: 1.89.0
+
+      - name: Verify runner and source provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD^)" = "$SOURCE_COMMIT"
+          git diff --exit-code "$SOURCE_COMMIT" HEAD -- solana
+          test "$(shasum -a 256 solana/Cargo.lock | awk '{print $1}')" = "$CARGO_LOCK_SHA256"
+
+      - name: Install the exact native toolchain payloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          agave_archive="$RUNNER_TEMP/solana-release-aarch64-apple-darwin-v2.1.21.tar.bz2"
+          platform_archive="$RUNNER_TEMP/platform-tools-osx-aarch64-v1.43.tar.bz2"
+          agave_root="$GITHUB_WORKSPACE/.repro-toolchains/agave-v2.1.21-aarch64-apple-darwin"
+          platform_root="$GITHUB_WORKSPACE/.repro-toolchains/home-native-osx-aarch64/.cache/solana/v1.43/platform-tools"
+
+          curl --proto '=https' --tlsv1.2 -fL --retry 3 -o "$agave_archive" "$AGAVE_URL"
+          curl --proto '=https' --tlsv1.2 -fL --retry 3 -o "$platform_archive" "$PLATFORM_TOOLS_URL"
+          printf '%s  %s\n' "$AGAVE_SHA256" "$agave_archive" | shasum -a 256 -c -
+          printf '%s  %s\n' "$PLATFORM_TOOLS_SHA256" "$platform_archive" | shasum -a 256 -c -
+
+          mkdir -p "$agave_root" "$platform_root"
+          tar -xjf "$agave_archive" -C "$agave_root"
+          tar -xjf "$platform_archive" -C "$platform_root"
+          test -x "$agave_root/solana-release/bin/cargo-build-sbf"
+          test -x "$platform_root/rust/bin/rustc"
+          test -x "$platform_root/llvm/bin/llvm-objcopy"
+          test "$(shasum -a 256 "$agave_root/solana-release/bin/cargo-build-sbf" | awk '{print $1}')" = "$CARGO_BUILD_SBF_SHA256"
+          test "$(shasum -a 256 "$platform_root/rust/bin/rustc" | awk '{print $1}')" = "$PLATFORM_RUSTC_SHA256"
+          test "$(shasum -a 256 "$platform_root/rust/bin/cargo" | awk '{print $1}')" = "$PLATFORM_CARGO_SHA256"
+          test "$(shasum -a 256 "$platform_root/llvm/bin/llvm-objcopy" | awk '{print $1}')" = "$PLATFORM_OBJCOPY_SHA256"
+          libstd="$(find "$platform_root/rust/lib/rustlib/sbf-solana-solana/lib" -maxdepth 1 -name 'libstd-*.rlib' -type f -print -quit)"
+          test -n "$libstd"
+          test "$(shasum -a 256 "$libstd" | awk '{print $1}')" = "$PLATFORM_LIBSTD_SHA256"
+
+      - name: Build and fingerprint both programs
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$GITHUB_WORKSPACE"
+          solana="$root/solana"
+          bridge_lib="$solana/programs/bridge/src/lib.rs"
+          relayer_lib="$solana/programs/base_relayer/src/lib.rs"
+          agave_root="$root/.repro-toolchains/agave-v2.1.21-aarch64-apple-darwin/solana-release"
+          builder="$agave_root/bin/cargo-build-sbf"
+          sdk="$agave_root/bin/sdk/sbf"
+          build_home="$root/.repro-toolchains/home-native-osx-aarch64"
+          platform_root="$build_home/.cache/solana/v1.43/platform-tools"
+          output="$root/repro-native-osx-aarch64"
+          host_home="$HOME"
+
+          rm -rf "$output"
+          mkdir -p "$output"
+          {
+            printf 'workflow_commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'source_parent=%s\n' "$(git rev-parse HEAD^)"
+            printf 'solana_tree=%s\n' "$(git rev-parse "$SOURCE_COMMIT:solana")"
+            printf 'cargo_lock_sha256='; shasum -a 256 "$solana/Cargo.lock" | awk '{print $1}'
+            printf 'runner_os='; uname -s
+            printf 'runner_arch='; uname -m
+            sw_vers
+            printf 'ImageOS=%s\nImageVersion=%s\n' "${ImageOS:-}" "${ImageVersion:-}"
+            rustc --version --verbose
+            cargo --version --verbose
+            file "$builder" "$platform_root/rust/bin/rustc" "$platform_root/llvm/bin/llvm-objcopy"
+            "$builder" --version
+            "$platform_root/rust/bin/rustc" --version --verbose
+            "$platform_root/rust/bin/cargo" --version --verbose
+            cat "$agave_root/version.yml"
+            cat "$platform_root/version.md"
+            printf 'agave_archive_sha256=%s\n' "$AGAVE_SHA256"
+            printf 'platform_tools_archive_sha256=%s\n' "$PLATFORM_TOOLS_SHA256"
+          } > "$output/toolchain-and-runner.txt" 2>&1
+
+          perl -0pi -e \
+            's/declare_id!\("GaxAZQ3BSYjfG65e8mGnBnNpmhqRHDJ33aKEASHh3A3P"\)/declare_id!("HNCne2FkVaNghhjKXapxJzPaBvAKDG1Ge3gqhZyfVWLM")/' \
+            "$bridge_lib"
+          perl -0pi -e \
+            's/declare_id!\("HPLodLSVpcUX73cXxT7NNss1frnr2XWf6yK3KPChRTjJ"\)/declare_id!("g1et5VenhfJHJwsdJsDbxWZuotD5H4iELNG61kS4fb9")/' \
+            "$relayer_lib"
+          grep -Fq 'declare_id!("HNCne2FkVaNghhjKXapxJzPaBvAKDG1Ge3gqhZyfVWLM")' "$bridge_lib"
+          grep -Fq 'declare_id!("g1et5VenhfJHJwsdJsDbxWZuotD5H4iELNG61kS4fb9")' "$relayer_lib"
+
+          export HOME="$build_home"
+          export RUSTUP_HOME="$host_home/.rustup"
+          export CARGO_HOME="$host_home/.cargo"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/base-bridge-sbf-target"
+          export PATH="$CARGO_HOME/bin:$(dirname "$builder"):$PATH"
+
+          set +e
+          (
+            cd "$solana"
+            "$builder" \
+              --arch sbfv1 \
+              --tools-version v1.43 \
+              --sbf-sdk "$sdk" \
+              --sbf-out-dir "$output" \
+              -- --locked
+          ) 2>&1 | tee "$output/build.log"
+          build_status=${PIPESTATUS[0]}
+          set -e
+
+          rm -f "$output/bridge-keypair.json" "$output/base_relayer-keypair.json"
+          printf 'build_status=%s\n' "$build_status" > "$output/result.env"
+          : > "$output/SHA256SUMS"
+          for binary in bridge.so base_relayer.so; do
+            if [[ -f "$output/$binary" ]]; then
+              (cd "$output" && shasum -a 256 "$binary") >> "$output/SHA256SUMS"
+              file "$output/$binary" >> "$output/toolchain-and-runner.txt"
+            fi
+          done
+
+          bridge_hash="$(awk '$2 == "bridge.so" {print $1}' "$output/SHA256SUMS")"
+          relayer_hash="$(awk '$2 == "base_relayer.so" {print $1}' "$output/SHA256SUMS")"
+          if [[ "$build_status" -eq 0 &&
+                "$bridge_hash" = "$EXPECTED_BRIDGE_SHA256" &&
+                "$relayer_hash" = "$EXPECTED_RELAYER_SHA256" ]]; then
+            printf 'exact-match\n' > "$output/verdict.txt"
+          else
+            printf 'mismatch-or-build-failure\n' > "$output/verdict.txt"
+          fi
+          cat "$output/SHA256SUMS"
+          cat "$output/verdict.txt"
+
+      - name: Upload native ELF evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: base-solana-native-repro-${{ github.run_id }}
+          path: repro-native-osx-aarch64/
+          if-no-files-found: warn
+          retention-days: 1
+          compression-level: 0
+
+      - name: Enforce exact-match verdict
+        if: always()
+        shell: bash
+        run: |
+          test -f repro-native-osx-aarch64/verdict.txt
+          test "$(cat repro-native-osx-aarch64/verdict.txt)" = exact-match
